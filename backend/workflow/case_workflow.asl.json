@@ -1,0 +1,93 @@
+{
+  "Comment": "Street Animal Night Patrol case lifecycle with timeout escalation",
+  "StartAt": "Triage",
+  "States": {
+    "Triage": {
+      "Type": "Task",
+      "Resource": "${TriageFunctionArn}",
+      "ResultPath": "$.triage",
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.triageError", "Next": "FallbackTriage"}],
+      "Next": "ValidateTriage"
+    },
+    "FallbackTriage": {
+      "Type": "Task",
+      "Resource": "${TriageFunctionArn}",
+      "Parameters": {"caseId.$": "$.caseId", "forceFallback": true},
+      "ResultPath": "$.triage",
+      "Next": "ValidateTriage"
+    },
+    "ValidateTriage": {
+      "Type": "Task",
+      "Resource": "${ValidateTriageFunctionArn}",
+      "ResultPath": "$.validated",
+      "Next": "IsAnimal"
+    },
+    "IsAnimal": {
+      "Type": "Choice",
+      "Choices": [{"Variable": "$.validated.status", "StringEquals": "FALSE_REPORT", "Next": "Closed"}],
+      "Default": "Dispatch"
+    },
+    "Dispatch": {
+      "Type": "Task",
+      "Resource": "${DispatchFunctionArn}",
+      "ResultPath": "$.dispatch",
+      "Next": "HasPatrol"
+    },
+    "HasPatrol": {
+      "Type": "Choice",
+      "Choices": [{"Variable": "$.dispatch.patrolId", "IsNull": false, "Next": "NotifyAndWait"}],
+      "Default": "EscalateWider"
+    },
+    "NotifyAndWait": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "${NotifyWaitFunctionArn}",
+        "Payload": {
+          "caseId.$": "$.caseId",
+          "patrolId.$": "$.dispatch.patrolId",
+          "taskToken.$": "$$.Task.Token"
+        }
+      },
+      "TimeoutSeconds": ${EscalationTimeoutSeconds},
+      "Catch": [{"ErrorEquals": ["States.Timeout"], "ResultPath": "$.timeout", "Next": "EscalateWider"}],
+      "Next": "Accepted"
+    },
+    "Accepted": {
+      "Type": "Pass",
+      "End": true
+    },
+    "EscalateWider": {
+      "Type": "Task",
+      "Resource": "${EscalateFunctionArn}",
+      "ResultPath": "$.escalation",
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.escalationError", "Next": "NotifyCoordinator"}],
+      "Next": "NotifyAndWaitWide"
+    },
+    "NotifyAndWaitWide": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "${NotifyWaitFunctionArn}",
+        "Payload": {
+          "caseId.$": "$.caseId",
+          "patrolId.$": "$.escalation.patrolId",
+          "taskToken.$": "$$.Task.Token"
+        }
+      },
+      "TimeoutSeconds": ${EscalationTimeoutSeconds},
+      "Catch": [{"ErrorEquals": ["States.Timeout"], "ResultPath": "$.timeoutWide", "Next": "NotifyCoordinator"}],
+      "Next": "Accepted"
+    },
+    "NotifyCoordinator": {
+      "Type": "Task",
+      "Resource": "${NotifyCoordinatorFunctionArn}",
+      "ResultPath": "$.coordinator",
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.coordinatorError", "Next": "Closed"}],
+      "Next": "Closed"
+    },
+    "Closed": {
+      "Type": "Succeed"
+    }
+  }
+}

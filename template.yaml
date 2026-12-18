@@ -1,0 +1,753 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Street Animal Night Patrol - dispatch for animal rescue on cold nights. One template for API, workflow, AI triage, data, alerts, scheduling and hosting config.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  BedrockModelId:
+    Type: String
+    Default: amazon.nova-lite-v1:0
+    Description: Multimodal model ID for the Bedrock Converse API. Must be enabled in your account and region.
+  EscalationTimeoutSeconds:
+    Type: Number
+    Default: 90
+    MinValue: 15
+    MaxValue: 900
+    Description: Wait for task-token acceptance before escalation. Shortened for the demo. Change it here or in the console state machine definition.
+  SearchRadiusKm:
+    Type: Number
+    Default: 3
+  WidenFactor:
+    Type: Number
+    Default: 2
+  PatrolSpeedKmh:
+    Type: Number
+    Default: 25
+    Description: Assumed speed for the ETA estimate (not live GPS).
+  ColdThresholdC:
+    Type: Number
+    Default: 2
+    Description: Configurable forecast minimum temperature threshold for cold-night activation. Not a validated safety figure.
+  Zone:
+    Type: String
+    Default: zone-central
+  ZoneLat:
+    Type: String
+    Default: "12.9716"
+  ZoneLon:
+    Type: String
+    Default: "77.5946"
+  PatrolAlertEmail:
+    Type: String
+    Default: ""
+    Description: Optional email subscription for patrol alerts (confirm the SNS email after deploy).
+  CoordinatorEmail:
+    Type: String
+    Default: ""
+    Description: Optional email subscription for escalations, roster alerts and alarms (confirm the SNS email after deploy).
+  WebAppUrl:
+    Type: String
+    Default: "http://localhost:5173"
+    Description: Public web app URL used in alert emails.
+
+Conditions:
+  HasPatrolEmail: !Not [!Equals [!Ref PatrolAlertEmail, ""]]
+  HasCoordinatorEmail: !Not [!Equals [!Ref CoordinatorEmail, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Handler: app.handler
+    Timeout: 10
+    MemorySize: 256
+    Layers:
+      - !Ref CommonLayer
+    Environment:
+      Variables:
+        CASE_TABLE: !Ref CasesTable
+        PATROL_TABLE: !Ref PatrolsTable
+        EVENT_TABLE: !Ref CaseEventsTable
+        SETTINGS_TABLE: !Ref SettingsTable
+        PHOTO_BUCKET: !Ref PhotosBucket
+        ALERT_TOPIC_ARN: !Ref AlertTopic
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        SEARCH_RADIUS_KM: !Ref SearchRadiusKm
+        WIDEN_FACTOR: !Ref WidenFactor
+        PATROL_SPEED_KMH: !Ref PatrolSpeedKmh
+        COLD_THRESHOLD_C: !Ref ColdThresholdC
+        RATE_LIMIT_PER_MINUTE: "20"
+        ESCALATION_TIMEOUT_SECONDS: !Ref EscalationTimeoutSeconds
+        WEIGHTS: '{"proximity":0.5,"availability":0.25,"kit":0.25}'
+        ZONE: !Ref Zone
+        ZONE_LAT: !Ref ZoneLat
+        ZONE_LON: !Ref ZoneLon
+        WEB_APP_URL: !Ref WebAppUrl
+
+Resources:
+  # ---------- Shared code layer ----------
+  CommonLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub night-patrol-common-${Stage}
+      Description: Shared geo, triage rules, dispatch scoring, escalation, DB and alert helpers
+      ContentUri: backend/common/
+      CompatibleRuntimes: [python3.12]
+
+  # ---------- Data ----------
+  CasesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub night-patrol-cases-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: caseId
+          AttributeType: S
+        - AttributeName: zone
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+      KeySchema:
+        - AttributeName: caseId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: ZoneStatusIndex
+          KeySchema:
+            - AttributeName: zone
+              KeyType: HASH
+            - AttributeName: status
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  PatrolsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub night-patrol-patrols-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: patrolId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: patrolId
+          KeyType: HASH
+
+  CaseEventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub night-patrol-case-events-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: caseId
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: S
+      KeySchema:
+        - AttributeName: caseId
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  SettingsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub night-patrol-settings-${Stage}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: key
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ---------- Files ----------
+  PhotosBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: [POST, PUT]
+            AllowedOrigins: ["*"]
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpirePhotos
+            Status: Enabled
+            Prefix: photos/
+            ExpirationInDays: 7
+
+  # ---------- Auth ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub night-patrol-users-${Stage}
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      ClientName: !Sub night-patrol-web-${Stage}
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+  PatrolGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: patrol
+      UserPoolId: !Ref UserPool
+      Precedence: 10
+
+  CoordinatorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: coordinator
+      UserPoolId: !Ref UserPool
+      Precedence: 5
+
+  # ---------- Alerts ----------
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Night Patrol alerts
+      Subscription:
+        - !If
+          - HasCoordinatorEmail
+          - Protocol: email
+            Endpoint: !Ref CoordinatorEmail
+          - !Ref AWS::NoValue
+
+  PatrolEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasPatrolEmail
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref PatrolAlertEmail
+      FilterPolicy:
+        alertType: [patrol, roster]
+
+  # ---------- API ----------
+  NightPatrolApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowHeaders: [content-type, authorization]
+        AllowMethods: [GET, POST, OPTIONS]
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      Auth:
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience:
+                - !Ref UserPoolClient
+
+  # ---------- Functions ----------
+  UploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/upload_url/
+      Description: Anonymous pre-signed S3 upload URL with type and size limits
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub ${PhotosBucket.Arn}/photos/*
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem, dynamodb:Scan]
+              Resource: !GetAtt SettingsTable.Arn
+      Events:
+        UploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /upload-url
+            Method: POST
+
+  CreateCaseFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/create_case/
+      Description: Anonymous case creation and workflow start
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref CaseWorkflow
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:Query]
+              Resource:
+                - !GetAtt CasesTable.Arn
+                - !Sub ${CasesTable.Arn}/index/*
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt CaseEventsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:UpdateItem, dynamodb:Scan]
+              Resource: !GetAtt SettingsTable.Arn
+            - Effect: Allow
+              Action: [states:StartExecution]
+              Resource: !Ref CaseWorkflow
+      Events:
+        CreateCase:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /cases
+            Method: POST
+
+  PublicFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/public_api/
+      Description: Anonymous public config and rounded case status
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: [!GetAtt CasesTable.Arn, !GetAtt PatrolsTable.Arn]
+            - Effect: Allow
+              Action: [dynamodb:Scan]
+              Resource: !GetAtt SettingsTable.Arn
+      Events:
+        PublicConfig:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /config/public
+            Method: GET
+        CaseStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /cases/{id}/status
+            Method: GET
+
+  TriageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/triage/
+      Timeout: 25
+      Description: Bedrock multimodal triage with schema validation and fallback
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt CasesTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:Scan]
+              Resource: !GetAtt SettingsTable.Arn
+            - Effect: Allow
+              Action: [s3:GetObject]
+              Resource: !Sub ${PhotosBucket.Arn}/photos/*
+            - Effect: Allow
+              Action: [bedrock:InvokeModel]
+              Resource:
+                - !Sub arn:aws:bedrock:*::foundation-model/*
+                - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*
+
+  ValidateTriageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/validate_triage/
+      Description: Strict triage validation, rule layer and status update
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt CasesTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt CaseEventsTable.Arn
+
+  DispatchFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/dispatch/
+      Description: Deterministic dispatch scoring and assignment
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt CasesTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:Scan]
+              Resource: [!GetAtt PatrolsTable.Arn, !GetAtt SettingsTable.Arn]
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt CaseEventsTable.Arn
+
+  NotifyWaitFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/notify_wait/
+      Description: Saves the task token and alerts the assigned patrol through SNS
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt CasesTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem]
+              Resource: !GetAtt PatrolsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt CaseEventsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:Scan]
+              Resource: !GetAtt SettingsTable.Arn
+            - Effect: Allow
+              Action: [sns:Publish]
+              Resource: !Ref AlertTopic
+
+  EscalateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/escalate/
+      Description: Widens the search radius once and re-scores
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt CasesTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:Scan]
+              Resource: !GetAtt PatrolsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:Scan]
+              Resource: !GetAtt SettingsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt CaseEventsTable.Arn
+            - Effect: Allow
+              Action: [sns:Publish]
+              Resource: !Ref AlertTopic
+
+  NotifyCoordinatorFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/notify_coordinator/
+      Description: Alerts the coordinator and marks the case ESCALATED
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt CasesTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt CaseEventsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:Scan]
+              Resource: !GetAtt SettingsTable.Arn
+            - Effect: Allow
+              Action: [sns:Publish]
+              Resource: !Ref AlertTopic
+
+  PatrolCasesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/patrol_cases/
+      Timeout: 15
+      Description: Patrol queue, accept, status updates and patrol map data
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:Scan]
+              Resource: !GetAtt CasesTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:Scan]
+              Resource: !GetAtt PatrolsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt CaseEventsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:Scan, dynamodb:UpdateItem]
+              Resource: !GetAtt SettingsTable.Arn
+            - Effect: Allow
+              Action: [s3:GetObject]
+              Resource: !Sub ${PhotosBucket.Arn}/photos/*
+            - Effect: Allow
+              Action: [s3:GetObject]
+              Resource: !Sub ${PhotosBucket.Arn}/demo/*
+            - Effect: Allow
+              Action: [states:SendTaskSuccess]
+              Resource:
+                - !Ref CaseWorkflow
+                - !Sub arn:aws:states:${AWS::Region}:${AWS::AccountId}:execution:night-patrol-cases-${Stage}:*
+      Events:
+        GetCases:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /cases
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+        GetPatrols:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /patrols
+            Method: GET
+            Auth:
+              Authorizer: CognitoJwt
+        AcceptCase:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /cases/{id}/accept
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwt
+        UpdateStatus:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /cases/{id}/status
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwt
+
+  AdminFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/admin/
+      Timeout: 40
+      MemorySize: 256
+      Description: Coordinator actions - cold-night switch, seed, simulate, morning summary
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:Query, dynamodb:Scan]
+              Resource:
+                - !GetAtt CasesTable.Arn
+                - !Sub ${CasesTable.Arn}/index/*
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:Scan]
+              Resource: !GetAtt PatrolsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem]
+              Resource: !GetAtt CaseEventsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:Scan]
+              Resource: !GetAtt SettingsTable.Arn
+            - Effect: Allow
+              Action: [s3:PutObject]
+              Resource: !Sub ${PhotosBucket.Arn}/*
+            - Effect: Allow
+              Action: [sns:Publish]
+              Resource: !Ref AlertTopic
+            - Effect: Allow
+              Action: [bedrock:InvokeModel]
+              Resource:
+                - !Sub arn:aws:bedrock:*::foundation-model/*
+                - !Sub arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*
+      Events:
+        ColdNight:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /admin/cold-night
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwt
+        Seed:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /admin/seed
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwt
+        Simulate:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /admin/simulate
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwt
+        MorningSummary:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref NightPatrolApi
+            Path: /admin/morning-summary
+            Method: POST
+            Auth:
+              Authorizer: CognitoJwt
+
+  ColdNightFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/cold_night/
+      Timeout: 20
+      Description: Hourly weather check (Open-Meteo) that opens a cold-night activation
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:PutItem, dynamodb:Scan]
+              Resource: !GetAtt SettingsTable.Arn
+            - Effect: Allow
+              Action: [sns:Publish]
+              Resource: !Ref AlertTopic
+      Events:
+        Hourly:
+          Type: ScheduleV2
+          Properties:
+            Name: night-patrol-cold-night-check
+            ScheduleExpression: rate(1 hour)
+            Description: Hourly cold-night temperature check
+
+  SimulateMoveFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: backend/functions/simulate_move/
+      Description: Moves simulated patrols toward their assigned case on a timer
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:Scan]
+              Resource: !GetAtt PatrolsTable.Arn
+            - Effect: Allow
+              Action: [dynamodb:Scan]
+              Resource: [!GetAtt CasesTable.Arn, !GetAtt SettingsTable.Arn]
+      Events:
+        Tick:
+          Type: ScheduleV2
+          Properties:
+            Name: night-patrol-simulated-patrol-move
+            ScheduleExpression: rate(1 minute)
+            Description: Simulated patrol movement tick
+
+  # ---------- Workflow ----------
+  StateMachineLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/vendedlogs/states/night-patrol-cases-${Stage}
+      RetentionInDays: 14
+
+  CaseWorkflow:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Name: !Sub night-patrol-cases-${Stage}
+      Type: STANDARD
+      DefinitionSubstitutions:
+        TriageFunctionArn: !GetAtt TriageFunction.Arn
+        ValidateTriageFunctionArn: !GetAtt ValidateTriageFunction.Arn
+        DispatchFunctionArn: !GetAtt DispatchFunction.Arn
+        NotifyWaitFunctionArn: !GetAtt NotifyWaitFunction.Arn
+        EscalateFunctionArn: !GetAtt EscalateFunction.Arn
+        NotifyCoordinatorFunctionArn: !GetAtt NotifyCoordinatorFunction.Arn
+        EscalationTimeoutSeconds: !Ref EscalationTimeoutSeconds
+      DefinitionUri: backend/workflow/case_workflow.asl.json
+      Logging:
+        Level: ALL
+        IncludeExecutionData: true
+        Destinations:
+          - CloudWatchLogsLogGroup:
+              LogGroupArn: !GetAtt StateMachineLogGroup.Arn
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [lambda:InvokeFunction]
+              Resource:
+                - !GetAtt TriageFunction.Arn
+                - !Sub ${TriageFunction.Arn}:*
+                - !GetAtt ValidateTriageFunction.Arn
+                - !Sub ${ValidateTriageFunction.Arn}:*
+                - !GetAtt DispatchFunction.Arn
+                - !Sub ${DispatchFunction.Arn}:*
+                - !GetAtt NotifyWaitFunction.Arn
+                - !Sub ${NotifyWaitFunction.Arn}:*
+                - !GetAtt EscalateFunction.Arn
+                - !Sub ${EscalateFunction.Arn}:*
+                - !GetAtt NotifyCoordinatorFunction.Arn
+                - !Sub ${NotifyCoordinatorFunction.Arn}:*
+        - Statement:
+            - Effect: Allow
+              Action:
+                - logs:CreateLogDelivery
+                - logs:GetLogDelivery
+                - logs:UpdateLogDelivery
+                - logs:DeleteLogDelivery
+                - logs:ListLogDeliveries
+                - logs:PutResourcePolicy
+                - logs:DescribeResourcePolicies
+                - logs:DescribeLogGroups
+              Resource: "*"
+
+  CaseWorkflowFailedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Night Patrol case workflow executions failed
+      Namespace: AWS/States
+      MetricName: ExecutionsFailed
+      Dimensions:
+        - Name: StateMachineArn
+          Value: !Ref CaseWorkflow
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+
+Outputs:
+  ApiUrl:
+    Description: HTTP API base URL. Set it as VITE_API_URL in frontend/.env
+    Value: !Sub https://${NightPatrolApi}.execute-api.${AWS::Region}.amazonaws.com
+  UserPoolId:
+    Description: Cognito user pool ID. Set it as VITE_COGNITO_USER_POOL_ID
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito app client ID. Set it as VITE_COGNITO_CLIENT_ID
+    Value: !Ref UserPoolClient
+  CognitoRegion:
+    Value: !Ref AWS::Region
+  PhotosBucketName:
+    Value: !Ref PhotosBucket
+  AlertTopicArn:
+    Value: !Ref AlertTopic
+  StateMachineArn:
+    Description: Step Functions case workflow ARN
+    Value: !Ref CaseWorkflow
+  WebAppUrl:
+    Value: !Ref WebAppUrl
