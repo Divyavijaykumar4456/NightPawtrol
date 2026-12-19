@@ -29,5 +29,5 @@ export function formatDateTime(value: string | null | undefined): string {
 }
 
 export function weatherText(minTempC: number | undefined): string {
-  return minTempC == null ? 'not available' : `${minTempC.toFixed(1)} C`;
+  return minTempC == null ? 'not available' : `${minTempC.toFixed(1)} °C`;
 }

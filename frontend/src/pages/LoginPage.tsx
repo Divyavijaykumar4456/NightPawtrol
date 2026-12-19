@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { setMockSession, signInReal } from '../auth';
+import Puppy from '../components/Puppy';
 import { usesDemoSignIn } from '../mode';
 
 export default function LoginPage() {
@@ -35,13 +36,14 @@ export default function LoginPage() {
 
   return (
     <div className="login-page">
-      <section className="card narrow">
-        <h1>Patrol and coordinator sign in</h1>
-        <p className="hint">Reporters do not sign in. This page is only for registered volunteers and the coordinator.</p>
+      <section className="card snow-cap narrow">
+        <Puppy scarf className="login-puppy" />
+        <h1>Welcome to the patrol</h1>
+        <p className="hint">Sign in is only for volunteers and the coordinator. You can report an animal without an account.</p>
 
         {mock ? (
           <>
-            <div className="alert">
+            <div className="info-note">
               Local simulated demo mode. No AWS account is connected. Pick a demo role below.
             </div>
             <div className="actions column">

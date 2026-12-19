@@ -3,6 +3,7 @@ import { Link, useLocation, useParams } from 'react-router-dom';
 import { api } from '../api/client';
 import MapView from '../components/MapView';
 import type { MapMarker } from '../components/MapView';
+import Puppy from '../components/Puppy';
 import { SimulatedBadge, UnverifiedTag } from '../components/Badges';
 import { formatTime, urgencyColor, urgencyLabel } from '../format';
 import type { PublicStatus } from '../types';
@@ -29,6 +30,9 @@ function stepIndex(status: PublicStatus['status']): number {
       return -1;
   }
 }
+
+// Celebrate only outcomes that are clearly good news. Free text can be sad news.
+const HAPPY_OUTCOMES = ['Handed to a local rescuer', 'Moved to a safer warm spot', 'Reunited with owner'];
 
 function statusMessage(status: PublicStatus): string {
   const patrol = status.assignedPatrolName || 'A patrol team';
@@ -106,10 +110,11 @@ export default function StatusPage() {
   const activeIdx = stepIndex(status.status);
   const isClosed = ['RESOLVED', 'UNSAFE', 'FALSE_REPORT'].includes(status.status);
   const showStepper = activeIdx >= 0;
+  const happy = status.status === 'RESOLVED' && HAPPY_OUTCOMES.includes(status.outcome ?? '');
 
   return (
     <div className="status-page">
-      <section className="card status-head">
+      <section className="card snow-cap status-head">
         <div className="row-between">
           <h1>Report status</h1>
           <div className="badge-row">
@@ -122,6 +127,14 @@ export default function StatusPage() {
         <div className={`status-message status-${status.status.toLowerCase()}`} role="status">
           {statusMessage(status)}
         </div>
+
+        {happy && (
+          <div className="cheer">
+            {Array.from({ length: 12 }, (_, i) => <i key={i} style={{ left: `${4 + i * 8}%`, animationDelay: `${(i % 5) * 0.3}s` }} />)}
+            <Puppy scarf hat />
+            <p><strong>Thank you.</strong> Someone is warmer tonight because you stopped to help.</p>
+          </div>
+        )}
 
         {duplicateNote && (
           <p className="hint">This may be the same animal as an earlier nearby report. We linked them to one case.</p>
@@ -153,7 +166,7 @@ export default function StatusPage() {
       </section>
 
       <section className="card">
-        <h2>What the patrol knows</h2>
+        <h2>What we told the patrol</h2>
         <p><strong>{status.species !== 'unknown' ? status.species : 'Animal'}</strong> &middot; {urgencyLabel(status.urgency)}</p>
         {status.conditionTags.length > 0 && (
           <div className="chip-row">

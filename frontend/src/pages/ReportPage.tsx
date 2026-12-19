@@ -1,11 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api/client';
 import MapView from '../components/MapView';
 import type { MapMarker } from '../components/MapView';
+import GiftTip from '../components/GiftTip';
+import WinterScene from '../components/WinterScene';
 import type { PublicConfig } from '../types';
+import { showColdNight } from '../winter';
 
 const DEFAULT_CENTER = { lat: 12.9716, lon: 77.5946 };
+const NOTE_LIMIT = 500;
+const QUICK_NOTES = ['shivering', 'soaked', 'injured', 'newborn', 'alone'];
 
 export default function ReportPage() {
   const navigate = useNavigate();
@@ -50,6 +55,7 @@ export default function ReportPage() {
       .then((cfg) => {
         if (!alive) return;
         setConfig(cfg);
+        showColdNight(cfg.activeTonight);
         if (!pinSetRef.current) setPin({ lat: cfg.zoneCenterLat, lon: cfg.zoneCenterLon });
       })
       .catch(() => {
@@ -89,6 +95,19 @@ export default function ReportPage() {
     setPreview(null);
     if (fileRef.current) fileRef.current.value = '';
   };
+
+  const noteParts = note.split(',').map((part) => part.trim()).filter(Boolean);
+  const toggleQuickNote = (word: string) => {
+    const parts = noteParts.includes(word) ? noteParts.filter((part) => part !== word) : [...noteParts, word];
+    const next = parts.join(', ');
+    if (next.length <= NOTE_LIMIT) setNote(next);
+  };
+
+  const steps = [
+    { label: 'Photo', done: Boolean(photo) },
+    { label: 'Place', done: locState === 'found' },
+    { label: 'Note (optional)', done: note.trim().length > 0 },
+  ];
 
   const markers: MapMarker[] = useMemo(() => [{
     id: 'report-pin',
@@ -138,19 +157,25 @@ export default function ReportPage() {
       {configError && <div className="alert" role="alert">{configError}</div>}
 
       <section className="hero">
-        <h1>See an animal in trouble tonight?</h1>
-        <p>Send a photo and a pin. A volunteer night patrol will get the report. No account needed.</p>
+        <h1>See an animal out in the cold?</h1>
+        <p>Send a photo and a pin. A volunteer patrol will get your report. No account needed.</p>
       </section>
 
-      <div className="safety-note">
-        <strong>Stay safe:</strong> do not photograph people. Do not touch or approach an animal that is
-        aggressive or badly hurt. Call a local vet or rescue group for help. First aid guidance here is
-        not veterinary care.
-      </div>
+      <WinterScene />
 
-      <form className="card form" onSubmit={onSubmit}>
+      <form className="card snow-cap form" onSubmit={onSubmit}>
+        <ol className="light-steps" aria-label="Report steps">
+          {steps.map((step) => (
+            <li key={step.label} className={step.done ? 'lit' : ''}>
+              <span className="light" aria-hidden="true" />
+              {step.label}
+              {step.done && <span className="sr-only"> done</span>}
+            </li>
+          ))}
+        </ol>
+
         <div className="field">
-          <label htmlFor="photo-input">1. Photo of the animal</label>
+          <label htmlFor="photo-input">1. Take a photo of the animal</label>
           <input
             id="photo-input"
             ref={fileRef}
@@ -162,6 +187,7 @@ export default function ReportPage() {
           />
           {!preview ? (
             <button type="button" className="btn big camera-btn" onClick={() => fileRef.current?.click()}>
+              <svg viewBox="0 0 32 26" aria-hidden="true"><path d="M4 6h5l3-4h8l3 4h5a3 3 0 0 1 3 3v13a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3Z" fill="currentColor" /><circle cx="16" cy="15" r="6" fill="#ffc857" /><circle cx="16" cy="15" r="3" fill="currentColor" /></svg>
               Take or choose a photo
             </button>
           ) : (
@@ -173,12 +199,17 @@ export default function ReportPage() {
           <p className="hint">JPEG, PNG or WebP, up to 5 MB.</p>
         </div>
 
-        <div className="field">
-          <label>2. Where is it?</label>
+        <p className="safety-note">
+          <strong>Stay safe.</strong> Do not touch or approach an animal that is aggressive or badly hurt. Call a
+          local vet or rescue group for help. Do not photograph people.
+        </p>
+
+        <div className="field" role="group" aria-labelledby="place-label">
+          <span id="place-label" className="field-title">2. Show us where it is</span>
           <div className="pin-status">
             {locState === 'locating' && <span>Finding your location...</span>}
-            {locState === 'found' && <span className="ok-text">Pin set at your location. Drag it to adjust.</span>}
-            {locState === 'error' && <span className="error-text">{locError}</span>}
+            {locState === 'found' && <span className="ok-text">Pin is set. Drag it to adjust.</span>}
+            {locState === 'error' && <span className="warn-text">{locError}</span>}
             <button type="button" className="btn secondary small" onClick={locate}>Use my location</button>
           </div>
           <MapView
@@ -189,20 +220,27 @@ export default function ReportPage() {
             onMarkerDragEnd={(_id, lat, lon) => { pinSetRef.current = true; setPin({ lat, lon }); setLocState('found'); }}
             onMapClick={(lat, lon) => { pinSetRef.current = true; setPin({ lat, lon }); setLocState('found'); }}
           />
-          <p className="hint">Tap the map or drag the pin. Coordinates stay rounded on the public status page.</p>
+          <p className="hint">Tap the map or drag the pin. The public status page shows only a rough area.</p>
         </div>
 
         <div className="field">
-          <label htmlFor="note-input">3. Add a note (optional)</label>
+          <label htmlFor="note-input">3. Anything else we should know? (optional)</label>
+          <div className="chip-row" role="group" aria-label="Quick notes">
+            {QUICK_NOTES.map((word) => (
+              <button key={word} type="button" className="chip-btn" aria-pressed={noteParts.includes(word)} onClick={() => toggleQuickNote(word)}>
+                {word}
+              </button>
+            ))}
+          </div>
           <textarea
             id="note-input"
             value={note}
             onChange={(e) => setNote(e.target.value)}
-            maxLength={500}
+            maxLength={NOTE_LIMIT}
             rows={3}
             placeholder="Example: small wet puppy near the bus stop, shivering"
           />
-          <p className="hint">{note.length}/500</p>
+          <p className="hint">{note.length}/{NOTE_LIMIT}</p>
         </div>
 
         {submitError && <div className="alert" role="alert">{submitError}</div>}
@@ -210,12 +248,14 @@ export default function ReportPage() {
         <button type="submit" className="btn primary big" disabled={submitting}>
           {submitting ? 'Sending report...' : 'Send report'}
         </button>
-        <p className="hint center">A patrol volunteer gets an alert. You will see live status on the next screen.</p>
+        <p className="hint center">A patrol volunteer gets an alert. You can follow the rescue on the next screen.</p>
       </form>
+
+      <GiftTip />
 
       <section className="links-card">
         <h2>Volunteer or coordinator?</h2>
-        <p><a href="/patrol">Patrol dashboard sign in</a> | <a href="/coordinator">Coordinator view sign in</a></p>
+        <p><Link to="/patrol">Open the patrol dashboard</Link> or <Link to="/coordinator">the coordinator view</Link>.</p>
       </section>
     </div>
   );

@@ -7,6 +7,7 @@ import { formatDateTime, urgencyColor, urgencyLabel, weatherText } from '../form
 import { STATUS_LABELS } from '../types';
 import { usePolling } from '../usePolling';
 import type { MorningSummary, PublicConfig, QueueCase } from '../types';
+import { showColdNight } from '../winter';
 
 export default function CoordinatorPage() {
   const navigate = useNavigate();
@@ -23,6 +24,7 @@ export default function CoordinatorPage() {
       setEscalated(q.cases.filter((c) => c.status === 'ESCALATED'));
       const cfg = await api.getPublicConfig();
       setConfig(cfg);
+      showColdNight(cfg.activeTonight);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load coordinator data.');
@@ -94,13 +96,13 @@ export default function CoordinatorPage() {
       {error && <div className="alert" role="alert">{error}</div>}
       {message && <div className="notice" role="status">{message}</div>}
 
-      <section className={`card cold-card ${active ? 'cold-on' : ''}`}>
+      <section className={`card snow-cap cold-card ${active ? 'cold-on' : ''}`}>
         <div className="row-between">
-          <h2>Cold-night activation</h2>
+          <h2>Cold-night mode</h2>
           {active && <SimulatedBadge label="Patrol active tonight" />}
         </div>
         <p className="cold-state">
-          Status: <strong>{active ? 'ACTIVE tonight' : 'Not active'}</strong>
+          <span className="cold-flake" aria-hidden="true">❄</span> <strong>{active ? 'On tonight. Volunteers are on alert.' : 'Off. No cold-night alert.'}</strong>
         </p>
         {active && (
           <div className="banner banner-active" role="status">
@@ -115,12 +117,15 @@ export default function CoordinatorPage() {
             Simulate cold night
           </button>
         </div>
+        <details>
+          <summary>How the weather check works</summary>
         <p className="hint">
           An EventBridge schedule runs a Lambda every hour. It reads the forecast minimum for the zone from
-          Open-Meteo and turns this on when the minimum is below {config ? config.coldThresholdC : 2} C.
+          Open-Meteo and turns this on when the minimum is below {config ? config.coldThresholdC : 2} °C.
           This threshold is a configurable default, not a validated safety figure. The manual switches work
           even if the weather check fails.
         </p>
+        </details>
         {lastCheck && (
           <p className="hint">
             Last weather check: {formatDateTime(lastCheck.checkedAt)} &middot;{' '}
@@ -133,10 +138,10 @@ export default function CoordinatorPage() {
 
       <section className="card">
         <div className="row-between">
-          <h2>Escalated cases</h2>
+          <h2>Cases waiting for you</h2>
           {escalated.some((c) => c.simulated) && <SimulatedBadge label="Simulated data" />}
         </div>
-        {escalated.length === 0 && <p className="empty">No escalated cases right now.</p>}
+        {escalated.length === 0 && <p className="empty">Nothing is escalated right now.</p>}
         {escalated.map((c) => (
           <article key={c.caseId} className="mini-case">
             <div className="badge-row">
@@ -157,7 +162,7 @@ export default function CoordinatorPage() {
       </section>
 
       <section className="card">
-        <h2>Seed and simulate controls</h2>
+        <h2>Demo controls</h2>
         <p className="hint">
           All seeded patrols, cases and movement are simulated demo data. They are never shown as real rescues.
         </p>
@@ -173,7 +178,7 @@ export default function CoordinatorPage() {
 
       <section className="card">
         <div className="row-between">
-          <h2>Morning summary (optional)</h2>
+          <h2>Morning summary</h2>
           {summary && (
             <span className={`badge ${summary.source === 'ai' ? 'badge-ai' : 'badge-unverified'}`}>
               {summary.source === 'ai' ? 'Bedrock AI' : 'Rule-based fallback'}

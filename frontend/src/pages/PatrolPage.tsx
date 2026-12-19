@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import { getCurrentSession, signOutSession } from '../auth';
 import MapView from '../components/MapView';
 import type { MapMarker } from '../components/MapView';
+import Puppy from '../components/Puppy';
 import { SimulatedBadge, StatusPill, UnverifiedTag } from '../components/Badges';
 import { formatTime, urgencyColor, urgencyLabel } from '../format';
 import { STATUS_LABELS } from '../types';
@@ -155,27 +156,22 @@ export default function PatrolPage() {
       {actionError && <div className="alert" role="alert">{actionError}</div>}
       {infoMsg && <div className="notice" role="status">{infoMsg}</div>}
 
-      <section className="card map-card">
-        <h2>Open cases and simulated patrols</h2>
-        <MapView center={center} markers={markers} height={320} fit zoom={13} />
-        <p className="hint">
-          Case pins are approximate until you accept and are assigned. Patrol positions are simulated demo
-          data, not live GPS. Map tiles &copy; OpenStreetMap contributors.
-        </p>
-      </section>
-
+      <div className="patrol-layout">
+        <div className="patrol-queue">
       {!queue && !error && <div className="card"><p className="loading">Loading dispatch queue...</p></div>}
 
       {queue && queue.cases.length === 0 && (
-        <div className="card empty">
-          <h2>No open cases</h2>
-          <p>New reports from the public appear here automatically.</p>
+        <div className="card snow-cap empty">
+          <Puppy scarf asleep />
+          <h2>All quiet tonight</h2>
+          <p>No open cases. New reports appear here automatically.</p>
         </div>
       )}
 
       {queue && queue.cases.length > 0 && (
         <section className="queue" aria-label="Dispatch queue">
-          <h2>Queue (sorted by urgency, then distance)</h2>
+          <h2>{queue.cases.length === 1 ? '1 animal needs help' : `${queue.cases.length} animals need help`}</h2>
+          <p className="hint">Most urgent first, then nearest.</p>
           {queue.cases.map((c) => {
             const mine = c.assignedPatrolId === me;
             const busy = busyId === c.caseId;
@@ -310,6 +306,16 @@ export default function PatrolPage() {
           })}
         </section>
       )}
+        </div>
+      <section className="card map-card">
+        <h2>Map of cases and patrols</h2>
+        <MapView center={center} markers={markers} height={320} fit zoom={13} />
+        <p className="hint">
+          Case pins are approximate until you accept and are assigned. Patrol positions are simulated demo
+          data, not live GPS. Map tiles &copy; OpenStreetMap contributors.
+        </p>
+      </section>
+      </div>
     </div>
   );
 }
